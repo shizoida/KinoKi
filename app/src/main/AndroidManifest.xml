@@ -30,13 +30,13 @@
         </activity>
 
         <!-- supportsPictureInPicture: on a phone the movie can shrink into the floating window. -->
+        <!-- Orientation is set in code: phones follow the rotation sensor, TVs stay landscape. -->
         <activity
             android:name=".PlayerActivity"
             android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout"
             android:exported="false"
             android:launchMode="singleTop"
             android:resizeableActivity="true"
-            android:screenOrientation="landscape"
             android:supportsPictureInPicture="true" />
 
         <service

@@ -37,3 +37,10 @@ secrets.properties
 .DS_Store
 Thumbs.db
 *.swp
+
+# Python / Windows desktop client
+__pycache__/
+*.py[cod]
+*.spec
+windows/build/
+windows/dist/

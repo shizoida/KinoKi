@@ -9,6 +9,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
 
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -22,6 +23,7 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
 
 /**
@@ -42,7 +44,8 @@ final class CastHost {
 
     private static final String TAG = "CastHost";
     private static final int MAX_LINE_BYTES = 8 * 1024;
-    private static final int MAX_BODY_BYTES = 64 * 1024;
+    /** A whole series' episode list can travel in the body (long Turkish series have hundreds of episodes). */
+    private static final int MAX_BODY_BYTES = 512 * 1024;
     private static final int SOCKET_TIMEOUT_MS = 5000;
 
     /** Turns HTTP commands into player calls; implemented by {@link PlayerActivity}. */
@@ -317,6 +320,9 @@ final class CastHost {
         final String title = body.optString("title", "");
         final String watchKey = body.optString("watchKey", url);
         final long positionMs = body.optLong("positionMs", 0);
+        final int episodeIndex = body.optInt("episodeIndex", -1);
+        final ArrayList<String> episodeUrls = strings(body.optJSONArray("episodeUrls"));
+        final ArrayList<String> episodeTitles = strings(body.optJSONArray("episodeTitles"));
 
         Remote listener = remote;
         Status current = status;
@@ -335,8 +341,24 @@ final class CastHost {
                 .putExtra(PlayerActivity.EXTRA_START_MS, positionMs)
                 .putExtra(PlayerActivity.EXTRA_CAST, true)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        if (!episodeUrls.isEmpty()) {
+            intent.putStringArrayListExtra(PlayerActivity.EXTRA_EPISODE_URLS, episodeUrls)
+                    .putStringArrayListExtra(PlayerActivity.EXTRA_EPISODE_TITLES, episodeTitles)
+                    .putExtra(PlayerActivity.EXTRA_EPISODE_INDEX, episodeIndex);
+        }
         context.startActivity(intent);
         return ok();
+    }
+
+    /** A JSON string array as a Java list; an absent array becomes an empty list. */
+    private static ArrayList<String> strings(JSONArray array) {
+        ArrayList<String> values = new ArrayList<>();
+        if (array != null) {
+            for (int i = 0; i < array.length(); i++) {
+                values.add(array.optString(i, ""));
+            }
+        }
+        return values;
     }
 
     private static String command(java.util.function.Consumer<Remote> action) {

@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.PictureInPictureParams;
 import android.content.Intent;
+import android.content.pm.ActivityInfo;
 import android.content.res.Configuration;
 import android.net.Uri;
 import android.os.Build;
@@ -38,6 +39,7 @@ import androidx.media3.ui.PlayerView;
 
 import org.json.JSONObject;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 
@@ -57,6 +59,10 @@ public class PlayerActivity extends Activity implements CastHost.Remote {
     static final String EXTRA_START_MS = "startMs";
     /** Opened by a cast from the phone, so no "resuming" message is needed. */
     static final String EXTRA_CAST = "cast";
+    /** The series' episodes, in list order, so the next one can start as soon as this one ends. */
+    static final String EXTRA_EPISODE_URLS = "episodeUrls";
+    static final String EXTRA_EPISODE_TITLES = "episodeTitles";
+    static final String EXTRA_EPISODE_INDEX = "episodeIndex";
 
     private static final long SAVE_INTERVAL_MS = 15_000;
     /** Resume slightly before where playback stopped, so the user catches the sentence they left in the middle of. */
@@ -185,6 +191,10 @@ public class PlayerActivity extends Activity implements CastHost.Remote {
     private String url;
     private String watchKey;
     private String title;
+    /** All episodes of the series being watched (empty for a movie), and which one is playing now. */
+    private final List<String> episodeUrls = new ArrayList<>();
+    private final List<String> episodeTitles = new ArrayList<>();
+    private int episodeIndex = -1;
 
     private CastClient.Device castDevice;
     private boolean castPolling;
@@ -205,6 +215,10 @@ public class PlayerActivity extends Activity implements CastHost.Remote {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        // A TV has a fixed landscape screen; on a phone the movie follows the system auto-rotate setting.
+        setRequestedOrientation(CastHost.isTv(this)
+                ? ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                : ActivityInfo.SCREEN_ORIENTATION_USER);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         setContentView(R.layout.activity_player);
 
@@ -265,7 +279,11 @@ public class PlayerActivity extends Activity implements CastHost.Remote {
 
         // Back on a screen that is casting (after a call, or after leaving the app): show the remote, not the video.
         CastClient.Session session = CastClient.session;
-        if (session != null && session.url.equals(url)) {
+        if (session != null && belongsToSeries(session.url)) {
+            if (!session.url.equals(url)) {
+                // The TV has already moved on to the next episode.
+                adoptEpisode(session.url);
+            }
             enterCastMode(session.device, CAST_RESTORE_TIMEOUT_MS);
         } else {
             startPlayback(getIntent().getLongExtra(EXTRA_START_MS, -1));
@@ -329,11 +347,61 @@ public class PlayerActivity extends Activity implements CastHost.Remote {
         startPlayback(getIntent().getLongExtra(EXTRA_START_MS, -1));
     }
 
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        // configChanges keeps playback running through a rotation, so re-apply the immersive
+        // full-screen state and the floating window's shape for the new screen dimensions.
+        boolean pip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && isInPictureInPictureMode();
+        if (castPanel.getVisibility() == View.VISIBLE || pip) {
+            showSystemBars();
+        } else {
+            hideSystemBarsNow();
+        }
+        updatePipParams();
+    }
+
     private void readIntent() {
         url = getIntent().getStringExtra(EXTRA_URL);
         watchKey = getIntent().getStringExtra(EXTRA_WATCH_KEY);
         title = getIntent().getStringExtra(EXTRA_TITLE);
+        episodeUrls.clear();
+        List<String> urls = getIntent().getStringArrayListExtra(EXTRA_EPISODE_URLS);
+        if (urls != null) {
+            episodeUrls.addAll(urls);
+        }
+        episodeTitles.clear();
+        List<String> labels = getIntent().getStringArrayListExtra(EXTRA_EPISODE_TITLES);
+        if (labels != null) {
+            episodeTitles.addAll(labels);
+        }
+        episodeIndex = getIntent().getIntExtra(EXTRA_EPISODE_INDEX, -1);
+        if (episodeIndex < 0 || episodeIndex >= episodeUrls.size() || !episodeUrls.get(episodeIndex).equals(url)) {
+            episodeIndex = episodeUrls.indexOf(url);
+        }
         setTitle(title);
+    }
+
+    /** The episode's name, as shown in the player, or the stream URL when there is no list. */
+    private String episodeTitle(int index) {
+        return index >= 0 && index < episodeTitles.size() ? episodeTitles.get(index) : url;
+    }
+
+    /** Whether {@code streamUrl} is this series' current episode or another one from its episode list. */
+    private boolean belongsToSeries(String streamUrl) {
+        return streamUrl != null && (streamUrl.equals(url) || episodeUrls.contains(streamUrl));
+    }
+
+    /** Switches the player to another episode of the same series (used when the TV has moved on by itself). */
+    private void adoptEpisode(String streamUrl) {
+        int index = episodeUrls.indexOf(streamUrl);
+        url = streamUrl;
+        watchKey = streamUrl;
+        if (index >= 0) {
+            episodeIndex = index;
+            title = episodeTitle(index);
+            setTitle(title);
+        }
     }
 
     // ---- picture-in-picture (phone) -----------------------------------------------------------------------------
@@ -461,6 +529,8 @@ public class PlayerActivity extends Activity implements CastHost.Remote {
 
         long saved = Progress.get(this, url);
         long start = startMs >= 0 ? startMs : saved > 0 ? Math.max(0, saved - REWIND_MS) : 0;
+        // The cast position only applies to this first start; after that the saved progress is authoritative.
+        getIntent().removeExtra(EXTRA_START_MS);
         boolean fromCast = getIntent().getBooleanExtra(EXTRA_CAST, false);
 
         OkHttpDataSource.Factory dataSource = new OkHttpDataSource.Factory(Site.client())
@@ -472,6 +542,16 @@ public class PlayerActivity extends Activity implements CastHost.Remote {
             @Override
             public void onPlayerError(PlaybackException error) {
                 Toast.makeText(PlayerActivity.this, R.string.playback_failed, Toast.LENGTH_LONG).show();
+            }
+
+            @Override
+            public void onPlaybackStateChanged(int playbackState) {
+                if (playbackState == Player.STATE_ENDED) {
+                    saveCurrentPosition();
+                    // Leave the listener before tearing the player down; the next episode gets a fresh one.
+                    Player ended = player;
+                    handler.post(() -> playNextEpisode(ended));
+                }
             }
 
             @Override
@@ -491,6 +571,7 @@ public class PlayerActivity extends Activity implements CastHost.Remote {
         castPanel.setVisibility(View.GONE);
         if (!CastHost.isTv(this)) {
             // The button appears once a TV with the app is actually seen on the network.
+            handler.removeCallbacks(checkCastHosts);
             handler.removeCallbacks(hideCastButton);
             castButton.setVisibility(View.GONE);
             handler.post(checkCastHosts);
@@ -516,9 +597,44 @@ public class PlayerActivity extends Activity implements CastHost.Remote {
 
         if (CastHost.isTv(this)) {
             CastHost.attach(this);
+            handler.removeCallbacks(publishProgress);
             handler.post(publishProgress);
         }
+        // Auto-play replaces the player while its progress loop is still pending; keep exactly one chain running.
+        handler.removeCallbacks(saveProgress);
         handler.postDelayed(saveProgress, SAVE_INTERVAL_MS);
+    }
+
+    /** Starts the next episode when the current one has played to its end; does nothing for a movie or the last episode. */
+    private boolean playNextEpisode(Player ended) {
+        if (player != ended) {
+            // Something else started (a cast, or another title) before the queued move ran.
+            return false;
+        }
+        if (episodeIndex < 0 || episodeIndex + 1 >= episodeUrls.size()) {
+            return false;
+        }
+        if (!activityStarted || isFinishing() || isDestroyed() || castDevice != null) {
+            return false;
+        }
+        int next = episodeIndex + 1;
+        String nextUrl = episodeUrls.get(next);
+        if (nextUrl == null || nextUrl.equals(url)) {
+            return false;
+        }
+        episodeIndex = next;
+        url = nextUrl;
+        watchKey = nextUrl;
+        title = episodeTitle(next);
+        setTitle(title);
+        if (player != null) {
+            playerView.setPlayer(null);
+            player.release();
+            player = null;
+        }
+        startPlayback(-1);
+        Toast.makeText(this, getString(R.string.next_episode, title), Toast.LENGTH_SHORT).show();
+        return true;
     }
 
     private void saveCurrentPosition() {
@@ -660,7 +776,8 @@ public class PlayerActivity extends Activity implements CastHost.Remote {
         }
         Toast.makeText(this, R.string.cast_connecting, Toast.LENGTH_SHORT).show();
         new Thread(() -> {
-            boolean ok = CastClient.play(device, url, title, watchKey, position);
+            boolean ok = CastClient.play(device, url, title, watchKey, position,
+                    episodeUrls, episodeTitles, episodeIndex);
             handler.post(() -> {
                 if (!ok) {
                     Toast.makeText(this, R.string.cast_failed, Toast.LENGTH_LONG).show();
@@ -713,9 +830,21 @@ public class PlayerActivity extends Activity implements CastHost.Remote {
         if (!castPolling || castDevice != device) {
             return;
         }
+        String playingUrl = status == null ? "" : status.optString("url", "");
         boolean playingThere = status != null && !status.optBoolean("idle", true)
-                && url.equals(status.optString("url", ""));
+                && belongsToSeries(playingUrl);
         if (playingThere) {
+            if (!playingUrl.equals(url)) {
+                // The TV automatically moved on to the next episode; the remote follows it.
+                if (castDurationMs > 0) {
+                    Progress.save(this, url, castPositionMs, castDurationMs);
+                    Progress.markWatchedIfDone(this, watchKey != null ? watchKey : url,
+                            castPositionMs, castDurationMs);
+                }
+                adoptEpisode(playingUrl);
+                CastClient.session = new CastClient.Session(device, url, title, watchKey);
+                castTitle.setText(title == null ? "" : title);
+            }
             castConnected = true;
             castPositionMs = status.optLong("positionMs", 0);
             castDurationMs = status.optLong("durationMs", 0);

@@ -16,9 +16,23 @@
     <string name="load_failed">ვერ ჩაიტვირთა. შეამოწმეთ ინტერნეტი</string>
     <string name="nothing_playable">ამ ფილმის ან სერიალის ნახვა ვერ მოხერხდა</string>
     <string name="playback_failed">ვიდეოს დაკვრა ვერ მოხერხდა</string>
+    <string name="next_episode">შემდეგი სერია: %s</string>
     <string name="resuming">გრძელდება %s-დან</string>
     <string name="season">სეზონი %s</string>
     <string name="imdb_rating">IMDb %s</string>
+
+    <!-- Year and IMDb rating filters -->
+    <string name="filter_year">წელი</string>
+    <string name="filter_year_selected">წელი: %s</string>
+    <string name="filter_year_from">დან (მაგ.: 2010)</string>
+    <string name="filter_year_to">მდე (მაგ.: 2025)</string>
+    <string name="filter_rating">IMDb</string>
+    <string name="filter_rating_selected">IMDb: %s+</string>
+    <string name="filter_rating_min">მინიმალური რეიტინგი (მაგ.: 7.0)</string>
+    <string name="filter_apply">გამოყენება</string>
+    <string name="filter_clear">გათიშვა</string>
+    <string name="filter_invalid">შეიყვანეთ სწორი მნიშვნელობა</string>
+    <string name="filter_no_results">ამ ფილტრებით არაფერი მოიძებნა</string>
 
     <!-- Picture-in-Picture on the phone -->
     <string name="pip_enter">პატარა ფანჯარა</string>

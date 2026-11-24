@@ -4,6 +4,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
 
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -131,14 +132,20 @@ final class CastClient {
         return new ArrayList<>(found.values());
     }
 
-    /** Asks the TV to open a stream at the position the phone is at. */
-    static boolean play(Device device, String url, String title, String watchKey, long positionMs) {
+    /** Asks the TV to open a stream at the position the phone is at, with the episode list for auto-play. */
+    static boolean play(Device device, String url, String title, String watchKey, long positionMs,
+                        List<String> episodeUrls, List<String> episodeTitles, int episodeIndex) {
         JSONObject body = new JSONObject();
         try {
             body.put("url", url);
             body.put("title", title == null ? "" : title);
             body.put("watchKey", watchKey == null ? url : watchKey);
             body.put("positionMs", positionMs);
+            if (episodeUrls != null && !episodeUrls.isEmpty()) {
+                body.put("episodeUrls", new JSONArray(episodeUrls));
+                body.put("episodeTitles", new JSONArray(episodeTitles));
+                body.put("episodeIndex", episodeIndex);
+            }
         } catch (JSONException e) {
             return false;
         }
