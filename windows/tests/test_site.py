@@ -1,6 +1,7 @@
 """Parsing tests with small copies of both the old and the current site markup."""
 
 import unittest
+from unittest.mock import patch
 
 from kinoki import site
 
@@ -40,6 +41,22 @@ NEW_MOVIE = """
 </div>
 """
 
+LAZY_MOVIE = """
+<div class="language-player-panel" data-player-id="movie-geo">
+  movie: [{"_lazyMovie":"token-geo"}];
+</div>
+<div class="language-player-panel" data-player-id="movie-rus">
+  movie: [{"label":"Русский","sources":[{"file":"https://cdn/ru.m3u8"}]}];
+</div>
+"""
+
+LAZY_SERIES = """
+<div class="language-player-panel" data-player-id="series-geo">
+  playlist: {"1":[{"title":"სერია 1","languages":[],"_lazyEpisode":"token-e1"},
+                 {"title":"სერია 2","languages":[],"_lazyEpisode":"token-e2"}]};
+</div>
+"""
+
 SERIES = """
 <div class="language-player-panel" data-player-id="series-geo">
   playlist: {"2":[{"title":"სერია 1","languages":[{"label":"ქართული",
@@ -62,15 +79,15 @@ class SiteTest(unittest.TestCase):
         self.assertEqual(len(titles), 1)
         title = titles[0]
         self.assertEqual(title.name, "ტესტი & ფილმი")
-        self.assertEqual(title.url, "https://mykadri.tv/123-test-film.html")
-        self.assertEqual(title.poster, "https://mykadri.tv/thumbs/test.jpg")
+        self.assertEqual(title.url, "https://mykadri.ai/123-test-film.html")
+        self.assertEqual(title.poster, "https://mykadri.ai/thumbs/test.jpg")
         self.assertEqual(title.year, "2024")
         self.assertEqual(title.rating, "7.9")
 
     def test_genres(self):
         genres = site.parse_genres(GENRES)
         self.assertEqual([genre.name for genre in genres], ["დრამა", "კომედია"])
-        self.assertEqual(genres[0].url, "https://mykadri.tv/f/cat=drama/")
+        self.assertEqual(genres[0].url, "https://mykadri.ai/f/cat=drama/")
 
     def test_search_url_encodes_georgian(self):
         self.assertIn("%E1%83%A1", site.search_url("სერიალი"))
@@ -84,6 +101,24 @@ class SiteTest(unittest.TestCase):
         item = site.parse_item(NEW_MOVIE)
         self.assertEqual(item.movie_url, "https://cdn/new.m3u8")
         self.assertEqual(item.seasons, [])
+
+    def test_lazy_movie_token_is_resolved(self):
+        languages = [{"label": "ქართული", "sources": [{"file": "https://cdn/lazy.m3u8"}]}]
+        with patch.object(site, "_request_languages", return_value=languages) as request:
+            item = site.parse_item(LAZY_MOVIE)
+        self.assertEqual(item.movie_url, "https://cdn/lazy.m3u8")
+        request.assert_called_once_with("token-geo")
+
+    def test_lazy_series_tokens_are_resolved(self):
+        languages = {
+            "token-e1": [{"label": "ქართული", "sources": [{"file": "https://cdn/e1.m3u8"}]}],
+            "token-e2": [{"label": "ქართული", "sources": [{"file": "https://cdn/e2.m3u8"}]}],
+        }
+        with patch.object(site, "_request_languages", side_effect=languages.get) as request:
+            item = site.parse_item(LAZY_SERIES)
+        self.assertEqual([episode.url for episode in item.seasons[0].episodes],
+                         ["https://cdn/e1.m3u8", "https://cdn/e2.m3u8"])
+        self.assertEqual(request.call_count, 2)
 
     def test_series_markup_sorts_seasons_numerically(self):
         item = site.parse_item(SERIES)

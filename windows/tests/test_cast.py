@@ -33,7 +33,7 @@ class CastHostTest(unittest.TestCase):
         payload = {
             "url": "https://cdn/test.m3u8",
             "title": "ტესტი",
-            "watchKey": "https://mykadri.tv/1.html",
+            "watchKey": "https://mykadri.ai/1.html",
             "positionMs": 12_000,
             "episodeUrls": ["https://cdn/e1.m3u8", "https://cdn/e2.m3u8"],
             "episodeTitles": ["1", "2"],

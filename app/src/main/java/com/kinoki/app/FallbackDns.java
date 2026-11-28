@@ -21,7 +21,7 @@ import okhttp3.Response;
 
 /**
  * Uses the system resolver, but adds addresses from DNS-over-HTTPS when that fails or a connection to the host has
- * failed. Some networks block mykadri.tv at their DNS (by returning nothing, or an address that goes nowhere), and
+ * failed. Some networks block mykadri.ai at their DNS (by returning nothing, or an address that goes nowhere), and
  * IPv6 networks hand out AAAA records that may not be reachable, so both A and AAAA records are asked for.
  */
 final class FallbackDns implements Dns {

@@ -12,25 +12,37 @@ import java.net.URLEncoder;
 import java.net.Proxy;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import okhttp3.Call;
 import okhttp3.EventListener;
+import okhttp3.FormBody;
 import okhttp3.OkHttpClient;
 import okhttp3.Protocol;
 import okhttp3.Request;
 import okhttp3.Response;
 import okio.BufferedSource;
 
-/** Fetches and scrapes mykadri.tv: category listings and the player data embedded in each title's page. */
+/** Fetches and scrapes mykadri.ai: category listings and the player data embedded in each title's page. */
 final class Site {
 
-    static final String BASE_URL = "https://mykadri.tv";
+    static final String BASE_URL = "https://mykadri.ai";
+    /** Links saved before the move still point here; they are rewritten when fetched. */
+    private static final String OLD_BASE_URL = "https://mykadri.tv";
+    /** The site no longer embeds stream URLs: player entries carry a token resolved through this endpoint. */
+    private static final String EPISODE_API_URL = BASE_URL + "/engine/plugins/jwp-fields/api/episode.php";
     static final String USER_AGENT = "Mozilla/5.0 (Linux; Android 11; TV) AppleWebKit/537.36 (KHTML, like Gecko) "
             + "Chrome/120.0 Safari/537.36";
 
@@ -80,6 +92,9 @@ final class Site {
             "language-player-panel\"\\s+data-player-id=\"([^\"]+)\"");
     private static final Pattern MOVIE_JSON = Pattern.compile("\\bmovie:\\s*\\[");
     private static final Pattern SERIES_JSON = Pattern.compile("\\bplaylist:\\s*\\{");
+    /** New pages hide the stream behind a token in every movie/episode entry. */
+    private static final Pattern LAZY_TOKEN = Pattern.compile(
+            "\"_lazy(?:Movie|Episode)\"\\s*:\\s*\"([^\"]+)\"");
     private static final Pattern GENRE_SELECT = Pattern.compile(
             "<select name=\"cat\"[^>]*>(.*?)</select>", Pattern.DOTALL);
     private static final Pattern GENRE_OPTION = Pattern.compile(
@@ -191,7 +206,7 @@ final class Site {
     }
 
     static String fetch(String url) throws IOException {
-        Request request = new Request.Builder().url(url).header("User-Agent", USER_AGENT).build();
+        Request request = new Request.Builder().url(canonicalUrl(url)).header("User-Agent", USER_AGENT).build();
         try (Response response = execute(request)) {
             if (!response.isSuccessful() || response.body() == null) {
                 throw new IOException("HTTP " + response.code());
@@ -215,7 +230,7 @@ final class Site {
 
     /** Reads the synopsis, poster and genres from a title's page, downloading only the first part of it. */
     static Details fetchDetails(String url) throws IOException {
-        Request request = new Request.Builder().url(url).header("User-Agent", USER_AGENT).build();
+        Request request = new Request.Builder().url(canonicalUrl(url)).header("User-Agent", USER_AGENT).build();
         try (Response response = execute(request)) {
             if (!response.isSuccessful() || response.body() == null) {
                 throw new IOException("HTTP " + response.code());
@@ -288,7 +303,7 @@ final class Site {
         return value.isEmpty() ? null : value;
     }
 
-    /** Turns site-relative links into absolute ones, leaving already absolute URLs untouched. */
+    /** Turns site-relative links into absolute ones; links saved before the move get the new domain. */
     private static String resolveUrl(String base, String value) {
         if (value == null) {
             return null;
@@ -298,17 +313,24 @@ final class Site {
             return null;
         }
         if (url.startsWith("//")) {
-            return "https:" + url;
+            return canonicalUrl("https:" + url);
         }
         if (url.startsWith("http://") || url.startsWith("https://")) {
-            return url;
+            return canonicalUrl(url);
         }
         if (url.startsWith("/")) {
             return BASE_URL + url;
         }
-        int slash = base == null ? -1 : base.lastIndexOf('/');
-        String folder = slash >= 0 ? base.substring(0, slash + 1) : BASE_URL + "/";
+        int slash = base == null ? -1 : canonicalUrl(base).lastIndexOf('/');
+        String folder = slash >= 0 ? canonicalUrl(base).substring(0, slash + 1) : BASE_URL + "/";
         return folder + url;
+    }
+
+    private static String canonicalUrl(String url) {
+        if (url != null && url.startsWith(OLD_BASE_URL)) {
+            return BASE_URL + url.substring(OLD_BASE_URL.length());
+        }
+        return url;
     }
 
     /** The first candidate in srcset, or the plain src when srcset is absent. */
@@ -327,6 +349,8 @@ final class Site {
     static Item parseItem(String html) throws JSONException {
         Item item = new Item();
         String page = COMMENT.matcher(html).replaceAll("");
+        // Tokens are resolved once, in parallel, before parsing the panels: a series can have dozens of episodes.
+        Map<String, JSONArray> lazyLanguages = resolveLazyLanguages(page);
 
         // Split the page into player panels (dubleaudio, movie-rus, series-geo, ...) and take the
         // preferred one that has data. Georgian/dubbed panels come first.
@@ -351,10 +375,10 @@ final class Site {
             int[] bounds = panels.get(index);
             String segment = page.substring(bounds[0], bounds[1]);
             if (panelId.contains("series")) {
-                if (fillSeries(item, segment)) {
+                if (fillSeries(item, segment, lazyLanguages)) {
                     return item;
                 }
-            } else if (fillMovie(item, segment)) {
+            } else if (fillMovie(item, segment, lazyLanguages)) {
                 return item;
             }
         }
@@ -376,10 +400,99 @@ final class Site {
         return 0;
     }
 
-    private static boolean fillMovie(Item item, String segment) throws JSONException {
+    /**
+     * Resolves every token on the page before parsing. A series can have dozens of episodes, so the requests run in a
+     * small pool instead of one by one. A token that fails simply leaves its entry without a stream.
+     */
+    private static Map<String, JSONArray> resolveLazyLanguages(String page) {
+        Set<String> tokens = new HashSet<>();
+        Matcher matcher = LAZY_TOKEN.matcher(page);
+        while (matcher.find()) {
+            tokens.add(matcher.group(1));
+        }
+        Map<String, JSONArray> resolved = new ConcurrentHashMap<>();
+        if (tokens.isEmpty()) {
+            return resolved;
+        }
+        ExecutorService pool = Executors.newFixedThreadPool(Math.min(8, tokens.size()));
+        List<Future<?>> futures = new ArrayList<>();
+        for (String token : tokens) {
+            futures.add(pool.submit(() -> {
+                JSONArray languages = requestLanguages(token);
+                if (languages != null) {
+                    resolved.put(token, languages);
+                }
+            }));
+        }
+        for (Future<?> future : futures) {
+            try {
+                future.get();
+            } catch (Exception ignored) {
+                // The entry is treated as having no stream below.
+            }
+        }
+        pool.shutdown();
+        return resolved;
+    }
+
+    /** Asks the same endpoint the site's own player uses to turn a token into a list of languages. */
+    private static JSONArray requestLanguages(String token) {
+        Request request = new Request.Builder()
+                .url(EPISODE_API_URL)
+                .header("User-Agent", USER_AGENT)
+                .header("X-JWP-Episode", "1")
+                .header("Referer", BASE_URL + "/")
+                .post(new FormBody.Builder().add("token", token).build())
+                .build();
+        try (Response response = execute(request)) {
+            if (!response.isSuccessful() || response.body() == null) {
+                return null;
+            }
+            JSONArray languages = new JSONObject(response.body().string()).optJSONArray("languages");
+            return languages != null && languages.length() > 0 ? languages : null;
+        } catch (IOException | JSONException error) {
+            return null;
+        }
+    }
+
+    /** Languages of one entry: a resolved token, a direct list, or the entry itself when it is a language. */
+    private static JSONArray languagesFor(JSONObject entry, Map<String, JSONArray> lazyLanguages)
+            throws JSONException {
+        JSONArray all = new JSONArray();
+        String token = entry.optString("_lazyMovie", entry.optString("_lazyEpisode", ""));
+        JSONArray resolved = token.isEmpty() ? null : lazyLanguages.get(token);
+        if (resolved != null) {
+            for (int i = 0; i < resolved.length(); i++) {
+                all.put(resolved.get(i));
+            }
+        }
+        if (all.length() == 0) {
+            JSONArray languages = entry.optJSONArray("languages");
+            if (languages != null) {
+                for (int i = 0; i < languages.length(); i++) {
+                    all.put(languages.get(i));
+                }
+            }
+        }
+        if (all.length() == 0 && entry.optJSONArray("sources") != null) {
+            all.put(entry);
+        }
+        return all;
+    }
+
+    private static boolean fillMovie(Item item, String segment, Map<String, JSONArray> lazyLanguages)
+            throws JSONException {
         Matcher movie = MOVIE_JSON.matcher(segment);
         if (movie.find()) {
-            String url = firstSourceUrl(new JSONArray(extractBalanced(segment, movie.end() - 1)));
+            JSONArray entries = new JSONArray(extractBalanced(segment, movie.end() - 1));
+            JSONArray all = new JSONArray();
+            for (int i = 0; i < entries.length(); i++) {
+                JSONArray languages = languagesFor(entries.getJSONObject(i), lazyLanguages);
+                for (int j = 0; j < languages.length(); j++) {
+                    all.put(languages.get(j));
+                }
+            }
+            String url = firstSourceUrl(all);
             if (url != null) {
                 item.movieUrl = url;
                 return true;
@@ -396,8 +509,7 @@ final class Site {
                 continue;
             }
             for (int i = 0; i < entries.length(); i++) {
-                JSONObject entry = entries.getJSONObject(i);
-                String url = firstSourceUrl(entry.optJSONArray("languages"));
+                String url = firstSourceUrl(languagesFor(entries.getJSONObject(i), lazyLanguages));
                 if (url != null) {
                     item.movieUrl = url;
                     return true;
@@ -407,7 +519,8 @@ final class Site {
         return false;
     }
 
-    private static boolean fillSeries(Item item, String segment) throws JSONException {
+    private static boolean fillSeries(Item item, String segment, Map<String, JSONArray> lazyLanguages)
+            throws JSONException {
         JSONObject playlist = playlist(segment);
         if (playlist == null) {
             return false;
@@ -420,7 +533,7 @@ final class Site {
             List<Episode> episodes = new ArrayList<>();
             for (int i = 0; i < entries.length(); i++) {
                 JSONObject episode = entries.getJSONObject(i);
-                String url = firstSourceUrl(episode.optJSONArray("languages"));
+                String url = firstSourceUrl(languagesFor(episode, lazyLanguages));
                 if (url != null) {
                     episodes.add(new Episode(episode.optString("title", String.valueOf(i + 1)), url));
                 }

@@ -1,6 +1,6 @@
 """HTTP client with the same DNS-over-HTTPS fallback as the Android app.
 
-Some networks resolve mykadri.tv to an address that goes nowhere (or hand out an
+Some networks resolve mykadri.ai to an address that goes nowhere (or hand out an
 unreachable AAAA record).  The Android app asks Cloudflare/Google over HTTPS when
 that happens; this module does the same for the Windows client.  The hostname is
 kept for TLS/SNI/certificate checking, only the socket destination is replaced.
@@ -141,3 +141,16 @@ def get(session: requests.Session, url: str, **kwargs) -> requests.Response:
         if host:
             mark_unreachable(host)
         return session.get(url, **request_kwargs)
+
+
+def post(session: requests.Session, url: str, **kwargs) -> requests.Response:
+    """POST with the same DNS fallback as GET, used to resolve player tokens."""
+    request_kwargs = {"timeout": (CONNECT_TIMEOUT, READ_TIMEOUT)}
+    request_kwargs.update(kwargs)
+    try:
+        return session.post(url, **request_kwargs)
+    except requests.RequestException:
+        host = host_of(url)
+        if host:
+            mark_unreachable(host)
+        return session.post(url, **request_kwargs)

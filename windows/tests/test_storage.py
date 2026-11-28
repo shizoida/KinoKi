@@ -7,8 +7,8 @@ from pathlib import Path
 from kinoki.site import Title
 from kinoki.storage import MIN_RESUME_MS, RECENT_LIMIT, State
 
-T1 = Title("First", "https://mykadri.tv/1.html", "p1", "2024", "7.0")
-T2 = Title("Second", "https://mykadri.tv/2.html", "p2", "2025", "8.0")
+T1 = Title("First", "https://mykadri.ai/1.html", "p1", "2024", "7.0")
+T2 = Title("Second", "https://mykadri.ai/2.html", "p2", "2025", "8.0")
 
 
 class StateTest(unittest.TestCase):
@@ -29,7 +29,7 @@ class StateTest(unittest.TestCase):
 
     def test_recent_is_capped_and_reordered(self):
         for index in range(RECENT_LIMIT + 3):
-            self.state.recent_add_first(Title(str(index), f"https://mykadri.tv/{index}"))
+            self.state.recent_add_first(Title(str(index), f"https://mykadri.ai/{index}"))
         recent = self.state.recent_all()
         self.assertEqual(len(recent), RECENT_LIMIT)
         self.assertEqual(recent[0].name, str(RECENT_LIMIT + 2))
@@ -54,7 +54,7 @@ class StateTest(unittest.TestCase):
         self.assertEqual(self.state.progress_get("https://cdn/video.m3u8?token=two"), 40_000)
 
     def test_watched_rule(self):
-        key = "https://mykadri.tv/1.html"
+        key = "https://mykadri.ai/1.html"
         self.state.mark_watched_if_done(key, 890_000, 1_000_000)
         self.assertFalse(self.state.is_watched(key))
         self.state.mark_watched_if_done(key, 901_000, 1_000_000)

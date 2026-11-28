@@ -1,4 +1,4 @@
-"""Reads mykadri.tv: category listings, genres, search and player data.
+"""Reads mykadri.ai: category listings, genres, search and player data.
 
 A direct port of the Android app's Site.java.  The site is scraped (there is no
 public API), so the regular expressions mirror the markup the Android client
@@ -11,12 +11,15 @@ from __future__ import annotations
 import html
 import json
 import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from urllib.parse import quote, urljoin
 
 from . import networking
 
-BASE_URL = "https://mykadri.tv"
+BASE_URL = "https://mykadri.ai"
+OLD_BASE_URL = "https://mykadri.tv"
+EPISODE_API_URL = BASE_URL + "/engine/plugins/jwp-fields/api/episode.php"
 
 HEAD_BYTES = 48 * 1024
 FILTER_SUFFIX = "/sort=date/order=desc/"
@@ -43,6 +46,8 @@ GENRES = re.compile(r'"genre"\s*:\s*"([^"]*)"')
 PANEL = re.compile(r'language-player-panel"\s+data-player-id="([^"]+)"')
 MOVIE_JSON = re.compile(r"\bmovie:\s*\[")
 SERIES_JSON = re.compile(r"\bplaylist:\s*\{")
+# New pages hide streams behind a token, resolved by the player through a POST endpoint.
+LAZY_TOKEN = re.compile(r'"_lazy(?:Movie|Episode)"\s*:\s*"([^"]+)"')
 GENRE_SELECT = re.compile(r'<select name="cat"[^>]*>(.*?)</select>', re.S)
 GENRE_OPTION = re.compile(r'<option value="([^"]+)">([^<]*)</option>')
 
@@ -106,6 +111,13 @@ def _plain(value: str) -> str:
     return html.unescape(value).strip()
 
 
+def _canonical_url(url: str) -> str:
+    """Links saved before the domain move still work."""
+    if url.startswith(OLD_BASE_URL):
+        return BASE_URL + url[len(OLD_BASE_URL):]
+    return url
+
+
 def _first(pattern: re.Pattern, text: str) -> str | None:
     match = pattern.search(text)
     if not match:
@@ -125,14 +137,14 @@ def _poster_url(block: str) -> str | None:
 
 
 def fetch(url: str) -> str:
-    response = networking.get(_SESSION, url)
+    response = networking.get(_SESSION, _canonical_url(url))
     if not response.ok:
         raise OSError(f"HTTP {response.status_code}")
     return response.text
 
 
 def fetch_bytes(url: str) -> bytes:
-    response = networking.get(_SESSION, url)
+    response = networking.get(_SESSION, _canonical_url(url))
     if not response.ok:
         raise OSError(f"HTTP {response.status_code}")
     return response.content
@@ -140,7 +152,7 @@ def fetch_bytes(url: str) -> bytes:
 
 def fetch_details(url: str) -> Details:
     """Only the beginning of a title page is needed for synopsis/poster/genres."""
-    response = networking.get(_SESSION, url, stream=True)
+    response = networking.get(_SESSION, _canonical_url(url), stream=True)
     if not response.ok:
         raise OSError(f"HTTP {response.status_code}")
     chunks: list[bytes] = []
@@ -163,7 +175,7 @@ def fetch_details(url: str) -> Details:
             poster = poster.replace("/w1280/", "/w342/")
     return Details(
         description or "",
-        urljoin(url, poster) if poster else None,
+        urljoin(_canonical_url(url), poster) if poster else None,
         _first(GENRES, head) or "",
     )
 
@@ -258,6 +270,58 @@ def _first_source_url(languages: list) -> str | None:
     return first.get("file") if isinstance(first, dict) else None
 
 
+def _request_languages(token: str) -> list | None:
+    """Asks the same endpoint the site's player uses to turn a token into languages."""
+    response = networking.post(
+        _SESSION,
+        EPISODE_API_URL,
+        data={"token": token},
+        headers={"X-JWP-Episode": "1", "Referer": BASE_URL + "/"},
+    )
+    if not response.ok:
+        return None
+    try:
+        languages = response.json().get("languages")
+    except ValueError:
+        return None
+    return languages if isinstance(languages, list) and languages else None
+
+
+def _resolve_lazy_languages(page: str) -> dict[str, list]:
+    """Resolve every token once, in parallel: a series can have dozens of episodes."""
+    tokens = set(LAZY_TOKEN.findall(page))
+    resolved: dict[str, list] = {}
+    if not tokens:
+        return resolved
+    with ThreadPoolExecutor(max_workers=min(8, len(tokens))) as pool:
+        futures = {pool.submit(_request_languages, token): token for token in tokens}
+        for future in as_completed(futures):
+            try:
+                languages = future.result()
+            except Exception:
+                languages = None
+            if languages:
+                resolved[futures[future]] = languages
+    return resolved
+
+
+def _languages_for(entry: dict, lazy_languages: dict[str, list]) -> list:
+    """Languages of one entry: a resolved token, a direct list, or the entry itself."""
+    all_languages: list = []
+    token = entry.get("_lazyMovie") or entry.get("_lazyEpisode")
+    if isinstance(token, str):
+        languages = lazy_languages.get(token)
+        if languages:
+            all_languages.extend(languages)
+    if not all_languages:
+        languages = entry.get("languages")
+        if isinstance(languages, list):
+            all_languages.extend(languages)
+    if not all_languages and isinstance(entry.get("sources"), list):
+        all_languages.append(entry)
+    return all_languages
+
+
 def _playlist(segment: str) -> dict | None:
     match = SERIES_JSON.search(segment)
     if not match:
@@ -269,12 +333,17 @@ def _playlist(segment: str) -> dict | None:
     return value if isinstance(value, dict) else None
 
 
-def _fill_movie(item: Item, segment: str) -> bool:
+def _fill_movie(item: Item, segment: str, lazy_languages: dict[str, list]) -> bool:
     match = MOVIE_JSON.search(segment)
     if match:
         try:
-            sources = json.loads(_extract_balanced(segment, match.end() - 1))
-            url = _first_source_url(sources)
+            entries = json.loads(_extract_balanced(segment, match.end() - 1))
+            all_languages: list = []
+            if isinstance(entries, list):
+                for entry in entries:
+                    if isinstance(entry, dict):
+                        all_languages.extend(_languages_for(entry, lazy_languages))
+            url = _first_source_url(all_languages)
         except (ValueError, TypeError, IndexError):
             url = None
         if url:
@@ -295,14 +364,14 @@ def _fill_movie(item: Item, segment: str) -> bool:
         for entry in playlist.get(key) or []:
             if not isinstance(entry, dict):
                 continue
-            url = _first_source_url(entry.get("languages") or [])
+            url = _first_source_url(_languages_for(entry, lazy_languages))
             if url:
                 item.movie_url = url
                 return True
     return False
 
 
-def _fill_series(item: Item, segment: str) -> bool:
+def _fill_series(item: Item, segment: str, lazy_languages: dict[str, list]) -> bool:
     playlist = _playlist(segment)
     if not playlist:
         return False
@@ -318,7 +387,7 @@ def _fill_series(item: Item, segment: str) -> bool:
         for index, entry in enumerate(playlist.get(key) or []):
             if not isinstance(entry, dict):
                 continue
-            url = _first_source_url(entry.get("languages") or [])
+            url = _first_source_url(_languages_for(entry, lazy_languages))
             if url:
                 episodes.append(Episode(str(entry.get("title", index + 1)), url))
         if episodes:
@@ -340,6 +409,7 @@ def _language_rank(panel_id: str) -> int:
 
 def parse_item(html_text: str) -> Item:
     page = COMMENT.sub("", html_text)
+    lazy_languages = _resolve_lazy_languages(page)
     panels: list[tuple[int, int, str]] = []
     for match in PANEL.finditer(page):
         if panels:
@@ -352,8 +422,8 @@ def parse_item(html_text: str) -> Item:
     for start, end, panel_id in ordered:
         segment = page[start:end]
         if "series" in panel_id.lower():
-            if _fill_series(item, segment):
+            if _fill_series(item, segment, lazy_languages):
                 return item
-        elif _fill_movie(item, segment):
+        elif _fill_movie(item, segment, lazy_languages):
             return item
     return item
