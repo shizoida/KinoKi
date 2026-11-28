@@ -30,6 +30,7 @@ import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -170,9 +171,12 @@ public class MainActivity extends Activity {
         genreButton = filterButton(filters, R.string.genre, v -> showGenreDialog());
         yearButton = filterButton(filters, R.string.filter_year, v -> showYearDialog());
         ratingButton = filterButton(filters, R.string.filter_rating, v -> showRatingDialog());
+        TextView randomButton = filterButton(filters, R.string.random, v -> playRandom());
+        randomButton.setContentDescription(getString(R.string.random));
         filters.addView(genreButton, 0);
         filters.addView(yearButton, 1);
         filters.addView(ratingButton, 2);
+        filters.addView(randomButton, 3);
 
         search.setOnEditorActionListener((v, actionId, event) -> {
             String query = v.getText().toString().trim();
@@ -676,12 +680,66 @@ public class MainActivity extends Activity {
             play(title, item.movieUrl, title.label, title.url, null);
             return;
         }
-        if (item.seasons.isEmpty()) {
+        if (buildEpisodeRows(title, item) == null) {
             Toast.makeText(this, R.string.nothing_playable, Toast.LENGTH_LONG).show();
             return;
         }
+        if (rows.contains(title)) {
+            toggle(title);
+        }
+    }
+
+    /** Plays a random title from the current list: a movie, or the first episode of a series. */
+    private void playRandom() {
+        List<Row> candidates = new ArrayList<>();
+        for (Row row : rows) {
+            if (row.kind == Kind.TITLE && row.title != null) {
+                candidates.add(row);
+            }
+        }
+        if (candidates.isEmpty()) {
+            Toast.makeText(this, R.string.loading, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Row picked = candidates.get(ThreadLocalRandom.current().nextInt(candidates.size()));
+        setStatus(getString(R.string.loading));
+        executor.execute(() -> {
+            try {
+                Site.Item item = Site.parseItem(Site.fetch(picked.url));
+                runOnUiThread(() -> onRandomLoaded(picked, item));
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    setStatus(null);
+                    Toast.makeText(this, R.string.load_failed, Toast.LENGTH_LONG).show();
+                });
+            }
+        });
+    }
+
+    private void onRandomLoaded(Row source, Site.Item item) {
+        setStatus(null);
+        // A copy keeps the visible list untouched when the picked series is already expanded.
+        Row title = new Row(source.title);
+        if (item.movieUrl != null) {
+            play(title, item.movieUrl, title.label, title.url, null);
+            return;
+        }
+        Row first = buildEpisodeRows(title, item);
+        if (first == null) {
+            Toast.makeText(this, R.string.nothing_playable, Toast.LENGTH_LONG).show();
+            return;
+        }
+        play(title, first.url, first.label, first.url, first);
+    }
+
+    /** Fills a title with season/episode rows and returns the first episode, or null when there is none. */
+    private Row buildEpisodeRows(Row title, Site.Item item) {
+        if (item.seasons.isEmpty()) {
+            return null;
+        }
         title.children = new ArrayList<>();
         boolean single = item.seasons.size() == 1;
+        Row first = null;
         for (Site.Season season : item.seasons) {
             Row parent = title;
             if (!single) {
@@ -695,11 +753,12 @@ public class MainActivity extends Activity {
                 Row episodeRow = new Row(Kind.EPISODE, parent.depth + 1, episode.title, episode.url);
                 episodeRow.owner = title;
                 parent.children.add(episodeRow);
+                if (first == null) {
+                    first = episodeRow;
+                }
             }
         }
-        if (rows.contains(title)) {
-            toggle(title);
-        }
+        return first;
     }
 
     /** Expands a row to show its children, or collapses it (removing all descendants from the visible list). */

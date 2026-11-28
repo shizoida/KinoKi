@@ -26,7 +26,7 @@
             android:orientation="horizontal" />
     </HorizontalScrollView>
 
-    <!-- Genre button is inserted before the search field in code -->
+    <!-- Genre, year, IMDb and random buttons are inserted before the search field in code -->
     <LinearLayout
         android:id="@+id/filters"
         android:layout_width="match_parent"

@@ -7,6 +7,7 @@
     <string name="all_genres">ყველა ჟანრი</string>
     <string name="genres_unavailable">ჟანრები ჯერ არ ჩატვირთულა</string>
     <string name="search_too_short">ჩაწერეთ მინიმუმ 3 სიმბოლო</string>
+    <string name="random">რენდომი</string>
     <string name="loading">იტვირთება…</string>
     <string name="nothing_found">არაფერი მოიძებნა</string>
     <string name="no_favorites">ფავორიტები ცარიელია. ფილმზე ან სერიალზე გრძლად დააჭირეთ OK-ს (ტელეფონზე თითით გააჩერეთ), რომ დაამატოთ</string>
